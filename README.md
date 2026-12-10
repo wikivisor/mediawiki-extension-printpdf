@@ -26,13 +26,15 @@ Requires MediaWiki 1.47+ and Chromium's headless shell on the web server.
    in `$wgUploadDirectory` (lazy loading removed; paths resolving outside it are not read).
    Nothing is fetched from the public site except images referenced by CSS and files missing
    on disk.
-3. Runs `$wgPrintPdfChromePath --headless --print-to-pdf` on it in a private temp directory,
-   without MediaWiki's shell memory and CPU limits (Chromium reserves far more virtual memory
-   than it uses), with a 120 s wall-clock limit, and streams the PDF inline
-   (`Cache-Control: private, no-store`). Chromium may only reach the wiki's own host
-   (`$wgCanonicalServer`): every other host, loopback included, goes to a proxy that doesn't
-   exist. Chromium runs without its own sandbox (Ubuntu's AppArmor and systemd's
-   `RestrictNamespaces` block it), as the PHP user.
+3. Pipes it through `bin/render`, which runs `$wgPrintPdfChromePath --headless --print-to-pdf`
+   in a private temporary directory and returns the PDF, without MediaWiki's shell memory and
+   CPU limits (Chromium reserves far more virtual memory than it uses), with a 120 s
+   wall-clock limit, and streams the PDF inline (`Cache-Control: private, no-store`).
+   Chromium may only reach the wiki's own host (`$wgCanonicalServer`): every other host,
+   loopback included, goes to a proxy that doesn't exist. Chromium runs without its own
+   sandbox (Ubuntu's AppArmor and systemd's `RestrictNamespaces` block it); with
+   `$wgPrintPdfRunAs` it runs as that system user through sudo instead of the PHP user, so it
+   can't read LocalSettings.php or write the wiki's files.
 
 ## Server setup (Ubuntu 24.04)
 
@@ -57,6 +59,42 @@ ldd /opt/chrome-headless-shell/current | grep 'not found' || echo "all libraries
 
 Upgrading Chromium: unpack the new version next to the old one, move the `current` link.
 
+### Chromium as its own user (recommended)
+
+A system user `printpdf` runs Chromium; PHP (`www-data`) may start only `bin/render` as that
+user. The rule allows any arguments, and `render` runs its first argument as Chromium, so
+`www-data` can run any program as `printpdf`: give that user nothing `www-data` doesn't have.
+The isolation holds only through file permissions: `printpdf` must not be able to read the
+wiki's secrets (LocalSettings.php and any file it includes) or write the wiki's code and
+uploads. It also needs PHP-FPM to be allowed to change users (systemd `NoNewPrivileges=no`,
+the Ubuntu default).
+
+As root, in one shell, with `IP` set to the wiki's directory (the one with LocalSettings.php).
+The sudoers line names the script's real path (symlinks resolved), the path PHP calls:
+
+```bash
+IP=/path/to/the/wiki
+R=$(readlink -f "$IP/extensions/PrintPdf/bin/render") && echo "render: $R"
+useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin printpdf
+chmod 640 "$IP/LocalSettings.php"
+case "$R" in *[!A-Za-z0-9/._-]*) echo "STOP: $R needs escaping in sudoers; use a path without spaces or special characters" ;; *) F=$(mktemp) && printf '%s\n' "www-data ALL=(printpdf) NOPASSWD: $R" > "$F" && visudo -cf "$F" && install -m 440 -o root -g root "$F" /etc/sudoers.d/printpdf; rm -f "$F" ;; esac
+```
+
+LocalSettings.php must stay readable by `www-data` (its group or owner), and `bin/render`
+must not be writable by `www-data`. Verify, in the same shell:
+
+```bash
+sudo -u printpdf cat "$IP/LocalSettings.php" > /dev/null; echo "read LocalSettings.php: exit=$? (want 1: Permission denied)"
+sudo -u printpdf touch "$IP/images/.printpdf-test"; echo "write images/: exit=$? (want 1: Permission denied)"
+printf '<h1>x</h1>' | sudo -u www-data /usr/bin/sudo -n -u printpdf -- "$R" /opt/chrome-headless-shell/current --headless --no-sandbox --disable-gpu 2>/dev/null | head -c 5; echo " (want %PDF-)"
+sudo -u www-data /usr/bin/sudo -n -u printpdf -- /usr/bin/id; echo "other commands: exit=$? (want 1: a password is required)"
+```
+
+Repeat the first line for every file with secrets that LocalSettings.php includes. `printpdf`
+needs to read (not write) the uploads and `$IP/resources` (images are read from disk); with
+uploads it can't read, PDFs come out without their images. Then set
+`$wgPrintPdfRunAs = 'printpdf';` and check `?action=printpdf` on a page with an uploaded image.
+
 ## Installing the extension
 
 1. Copy this directory to `$IP/extensions/PrintPdf`.
@@ -66,6 +104,8 @@ Upgrading Chromium: unpack the new version next to the old one, move the `curren
    wfLoadExtension( 'PrintPdf' );
    // Optional, if Chromium lives elsewhere:
    // $wgPrintPdfChromePath = '/opt/chrome-headless-shell/current';
+   // Recommended, after "Chromium as its own user":
+   // $wgPrintPdfRunAs = 'printpdf';
    ```
 
 3. Who may print: the right `printpdf`, granted to sysops by default. Every request starts

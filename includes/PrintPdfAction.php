@@ -81,57 +81,61 @@ class PrintPdfAction extends Action {
 			return;
 		}
 
-		$dir = wfTempDir() . '/printpdf-' . bin2hex( random_bytes( 8 ) );
-		if ( !wfMkdirParents( $dir, 0700, __METHOD__ ) ) {
+		// bin/render runs Chromium in its own temporary directory: HTML in, PDF out. With
+		// $wgPrintPdfRunAs it runs through sudo as that user, who can't read the wiki's secrets.
+		$render = [ dirname( __DIR__ ) . '/bin/render', $chrome ];
+		$runAs = $config->get( 'PrintPdfRunAs' );
+		if ( $runAs !== null ) {
+			$render = [ '/usr/bin/sudo', '-n', '-u', $runAs, '--', ...$render ];
+		}
+		$wikiHost = parse_url( $config->get( MainConfigNames::CanonicalServer ), PHP_URL_HOST );
+		$flags = [
+			'--headless',
+			// Ubuntu's AppArmor blocks Chromium's own sandbox for unprivileged users;
+			// the document is built here, from the wiki's own content.
+			'--no-sandbox',
+			'--disable-gpu',
+			'--no-pdf-header-footer',
+			// Network only to the wiki itself: every other host, loopback included,
+			// goes to a proxy that doesn't exist
+			'--proxy-server=http://127.0.0.1:9',
+			"--proxy-bypass-list=<-loopback>;$wikiHost",
+			// Wait for network resources (CSS images, fonts) before printing
+			'--virtual-time-budget=10000',
+		];
+		// The PDF goes to a file of the PHP user's (the shell redirects as that user), not into
+		// memory: image-heavy pages give PDFs of tens of megabytes
+		$pdf = tempnam( wfTempDir(), 'printpdf' );
+		if ( $pdf === false ) {
 			$this->showError( 500, 'printpdf-error-render', '-' );
 			return;
 		}
 		try {
-			file_put_contents( "$dir/page.html", $this->buildDocument( $parserOutput ) );
-			$wikiHost = parse_url( $config->get( MainConfigNames::CanonicalServer ), PHP_URL_HOST );
 			$result = $this->commandFactory->create()
-				->params(
-					$chrome,
-					'--headless',
-					// Ubuntu's AppArmor blocks Chromium's own sandbox for unprivileged users;
-					// the document is built here, from the wiki's own content.
-					'--no-sandbox',
-					'--disable-gpu',
-					'--no-pdf-header-footer',
-					// Network only to the wiki itself: every other host, loopback included,
-					// goes to a proxy that doesn't exist
-					'--proxy-server=http://127.0.0.1:9',
-					"--proxy-bypass-list=<-loopback>;$wikiHost",
-					// Wait for network resources (CSS images, fonts) before printing
-					'--virtual-time-budget=10000',
-					"--user-data-dir=$dir/profile",
-					"--print-to-pdf=$dir/page.pdf",
-					self::fileUrl( "$dir/page.html" )
-				)
-				->environment( [ 'HOME' => $dir, 'XDG_CACHE_HOME' => "$dir/cache" ] )
+				->params( ...$render, ...$flags )
+				->unsafeParams( '>', escapeshellarg( $pdf ) )
+				->stdin( $this->buildDocument( $parserOutput ) )
 				// Chromium reserves far more virtual memory than it uses, so a memory limit
 				// (ulimit -v) kills it; CPU time adds up over its processes. Only wall time counts.
 				->limits( [ 'memory' => 0, 'time' => 0, 'filesize' => 0, 'walltime' => self::TIMEOUT ] )
-				->includeStderr()
 				->execute();
-			$pdf = "$dir/page.pdf";
-			if ( $result->getExitCode() !== 0 || !is_file( $pdf ) || filesize( $pdf ) === 0 ) {
-				$output = $result->getStdout();
+			if ( $result->getExitCode() !== 0 || file_get_contents( $pdf, false, null, 0, 5 ) !== '%PDF-' ) {
+				$output = substr( $result->getStderr(), -4000 );
 				LoggerFactory::getInstance( 'PrintPdf' )->error(
-					'Chromium failed for {title} with exit code {exitCode}: {output}',
+					'Rendering failed for {title} with exit code {exitCode}: {output}',
 					[
 						'title' => $this->getTitle()->getPrefixedText(),
 						'exitCode' => $result->getExitCode(),
-						'output' => substr( $output, -4000 ),
+						'output' => $output,
 					]
 				);
 				$this->showError( 500, 'printpdf-error-render', (string)$result->getExitCode(),
-					$config->get( MainConfigNames::ShowExceptionDetails ) ? substr( $output, -4000 ) : null );
+					$config->get( MainConfigNames::ShowExceptionDetails ) ? $output : null );
 				return;
 			}
 			$this->sendPdf( $pdf );
 		} finally {
-			wfRecursiveRemoveDir( $dir );
+			unlink( $pdf );
 		}
 	}
 
@@ -318,6 +322,9 @@ class PrintPdfAction extends Action {
 		return 'file://' . implode( '/', array_map( 'rawurlencode', explode( '/', $path ) ) );
 	}
 
+	/**
+	 * @param string $pdf path of the PDF file
+	 */
 	private function sendPdf( string $pdf ): void {
 		$this->getOutput()->disable();
 		$name = $this->getTitle()->getText() . '.pdf';

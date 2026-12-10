@@ -1,0 +1,23 @@
+#!/bin/sh
+# PrintPdf renderer: reads a page's HTML on stdin, writes its PDF to stdout.
+# Usage: render <chromium> [chromium flags...]
+# Runs Chromium in a private temporary directory (profile, caches, page, PDF) and removes it
+# afterwards, as whichever user runs this script: PrintPdfAction calls it directly, or through
+# sudo as a dedicated user ($wgPrintPdfRunAs), so Chromium can't read or write the wiki's files.
+set -eu
+chrome=$1
+shift
+work=$(mktemp -d /tmp/printpdf.XXXXXXXX)
+pid=
+trap 'rm -rf "$work"' EXIT
+# On a timeout (TERM) or interrupt: stop Chromium (TERM, after 2 s KILL; its helper processes
+# end with it), then exit, which runs the cleanup above (dash runs an EXIT trap on exit, not
+# when a signal kills the shell)
+trap 'if [ -n "$pid" ]; then kill "$pid" 2>/dev/null; sleep 2; kill -9 "$pid" 2>/dev/null; fi; exit 143' TERM INT HUP
+cat > "$work/page.html"
+HOME=$work XDG_CACHE_HOME=$work/cache "$chrome" "$@" \
+	"--user-data-dir=$work/profile" "--print-to-pdf=$work/page.pdf" "file://$work/page.html" >&2 &
+pid=$!
+wait "$pid"
+pid=
+cat "$work/page.pdf"

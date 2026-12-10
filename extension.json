@@ -1,6 +1,6 @@
 {
 	"name": "PrintPdf",
-	"version": "0.2.1",
+	"version": "0.3.2",
 	"author": [
 		"Anton Krom"
 	],
@@ -45,6 +45,10 @@
 		"PrintPdfChromePath": {
 			"description": "Path of the Chromium headless shell that prints the page to PDF.",
 			"value": "/opt/chrome-headless-shell/current"
+		},
+		"PrintPdfRunAs": {
+			"description": "System user that runs Chromium (through sudo -n -u), so it can't read or write the wiki's files; null runs it as the PHP user.",
+			"value": null
 		}
 	},
 	"MessagesDirs": {
