@@ -2,7 +2,10 @@
 
 namespace MediaWiki\Extension\PrintPdf;
 
+use FilesystemIterator;
+use MediaWiki\Logger\LoggerFactory;
 use RuntimeException;
+use UnexpectedValueException;
 
 /**
  * Rendered PDFs on disk, and the locks that bound rendering.
@@ -37,7 +40,7 @@ class PdfCache {
 	private const POLL = 0.2;
 
 	/** Cached PDF names: page id, revision id, key */
-	private const ENTRY = '/^(\d+)-(\d+)-([0-9a-f]{64})\.pdf$/';
+	private const ENTRY = '/\A(\d+)-\d+-[0-9a-f]{64}\.pdf\z/';
 
 	public function __construct(
 		private readonly string $directory,
@@ -133,13 +136,18 @@ class PdfCache {
 		if ( !rename( $temporaryFile, $path ) ) {
 			return false;
 		}
-		foreach ( glob( "{$this->directory}/$pageId-*.pdf" ) ?: [] as $file ) {
+		foreach ( glob( "{$this->directory}/$pageId-*.pdf", GLOB_NOSORT ) ?: [] as $file ) {
 			if ( $file !== $path && preg_match( self::ENTRY, basename( $file ), $m ) && (int)$m[1] === $pageId ) {
 				@unlink( $file );
 			}
 		}
 		if ( random_int( 1, self::SWEEP_EVERY ) === 1 ) {
-			$this->sweep();
+			try {
+				$this->sweep();
+			} catch ( RuntimeException | UnexpectedValueException $e ) {
+				// The PDF is published; cleanup is best-effort
+				LoggerFactory::getInstance( 'PrintPdf' )->warning( 'Sweep failed: {message}', [ 'message' => $e->getMessage() ] );
+			}
 		}
 		return true;
 	}
@@ -149,14 +157,28 @@ class PdfCache {
 	 */
 	public function sweep(): void {
 		$now = time();
-		foreach ( array_keys( $this->entries() ) as $name ) {
-			if ( $now - (int)@filemtime( "{$this->directory}/$name" ) > $this->expiryDays * 86400 ) {
-				@unlink( "{$this->directory}/$name" );
+		$cutoff = $now - $this->expiryDays * 86400;
+		foreach ( new FilesystemIterator( $this->directory ) as $entry ) {
+			$name = $entry->getFilename();
+			$file = $entry->getPathname();
+			if ( str_starts_with( $name, 'render-' ) ) {
+				if ( $this->isOlderThan( $file, $now - 3600 ) ) {
+					@unlink( $file );
+				}
+				continue;
 			}
-		}
-		foreach ( glob( "{$this->directory}/render-*" ) ?: [] as $file ) {
-			if ( $now - (int)@filemtime( $file ) > 3600 ) {
-				@unlink( $file );
+			if ( !preg_match( self::ENTRY, $name, $match ) || !$this->isOlderThan( $file, $cutoff ) ) {
+				continue;
+			}
+			try {
+				$this->withPageLock( (int)$match[1], 0, function () use ( $file, $cutoff ) {
+					// A render may have replaced this path since the first check.
+					if ( $this->isOlderThan( $file, $cutoff ) ) {
+						@unlink( $file );
+					}
+				} );
+			} catch ( PdfCacheBusy ) {
+				// Leave active buckets for another sweep, including the publisher's bucket.
 			}
 		}
 	}
@@ -169,19 +191,10 @@ class PdfCache {
 		return max( 1, $this->renderSlots );
 	}
 
-	/**
-	 * Cached PDFs in the directory: file name => [ page id, revision id, key ].
-	 *
-	 * @return array<string,array{int,int,string}>
-	 */
-	private function entries(): array {
-		$entries = [];
-		foreach ( scandir( $this->directory ) ?: [] as $name ) {
-			if ( preg_match( self::ENTRY, $name, $m ) ) {
-				$entries[$name] = [ (int)$m[1], (int)$m[2], $m[3] ];
-			}
-		}
-		return $entries;
+	private function isOlderThan( string $file, int $cutoff ): bool {
+		clearstatcache( true, $file );
+		$mtime = @filemtime( $file );
+		return $mtime !== false && $mtime < $cutoff;
 	}
 
 	/**
