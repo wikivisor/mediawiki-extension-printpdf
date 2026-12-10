@@ -1,0 +1,15 @@
+{
+	"@metadata": {
+		"authors": [
+			"Anton Krom"
+		]
+	},
+	"printpdf-desc": "Prints a page to PDF with Chromium, styled by the wiki's print styles (MediaWiki:Print.css)",
+	"printpdf-action": "PDF",
+	"printpdf-error-title": "PDF could not be created",
+	"printpdf-error-chrome-missing": "The PDF renderer is not installed: <code>$1</code> is not an executable file.",
+	"printpdf-error-render": "The PDF renderer failed (exit code $1). Details are in the server log, channel <code>PrintPdf</code>.",
+	"printpdf-error-nopage": "This page does not exist, so there is nothing to print.",
+	"right-printpdf": "Download pages as PDF",
+	"action-printpdf": "download this page as PDF"
+}

@@ -1,0 +1,15 @@
+{
+	"@metadata": {
+		"authors": [
+			"Anton Krom"
+		]
+	},
+	"printpdf-desc": "{{desc|name=PrintPdf|url=}}",
+	"printpdf-action": "Label of the page action (tab or menu item) that downloads the page as PDF.",
+	"printpdf-error-title": "Page title shown when the PDF could not be created.",
+	"printpdf-error-chrome-missing": "Error shown when the configured Chromium binary is missing.\n\nParameters:\n* $1 - configured path ($wgPrintPdfChromePath)",
+	"printpdf-error-render": "Error shown when Chromium exited without producing a PDF.\n\nParameters:\n* $1 - exit code",
+	"printpdf-error-nopage": "Error shown when the PDF action is used on a page that does not exist.",
+	"right-printpdf": "{{doc-right|printpdf}}",
+	"action-printpdf": "{{doc-action|printpdf}}"
+}

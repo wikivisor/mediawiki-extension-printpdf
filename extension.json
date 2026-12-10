@@ -1,0 +1,56 @@
+{
+	"name": "PrintPdf",
+	"version": "0.2.1",
+	"author": [
+		"Anton Krom"
+	],
+	"descriptionmsg": "printpdf-desc",
+	"license-name": "GPL-2.0-or-later",
+	"type": "other",
+	"requires": {
+		"MediaWiki": ">= 1.47.0"
+	},
+	"AutoloadNamespaces": {
+		"MediaWiki\\Extension\\PrintPdf\\": "includes/"
+	},
+	"Actions": {
+		"printpdf": {
+			"class": "MediaWiki\\Extension\\PrintPdf\\PrintPdfAction",
+			"services": [
+				"ShellCommandFactory",
+				"ResourceLoader",
+				"SkinFactory",
+				"UrlUtils",
+				"ContentLanguage"
+			]
+		}
+	},
+	"HookHandlers": {
+		"main": {
+			"class": "MediaWiki\\Extension\\PrintPdf\\Hooks"
+		}
+	},
+	"Hooks": {
+		"SkinTemplateNavigation::Universal": "main"
+	},
+	"AvailableRights": [
+		"printpdf"
+	],
+	"GroupPermissions": {
+		"sysop": {
+			"printpdf": true
+		}
+	},
+	"config": {
+		"PrintPdfChromePath": {
+			"description": "Path of the Chromium headless shell that prints the page to PDF.",
+			"value": "/opt/chrome-headless-shell/current"
+		}
+	},
+	"MessagesDirs": {
+		"PrintPdf": [
+			"i18n"
+		]
+	},
+	"manifest_version": 2
+}
