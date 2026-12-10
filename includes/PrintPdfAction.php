@@ -20,6 +20,7 @@ use MediaWiki\ResourceLoader\SkinModule;
 use MediaWiki\Shell\CommandFactory;
 use MediaWiki\Skin\SkinFactory;
 use MediaWiki\Utils\UrlUtils;
+use RuntimeException;
 
 /**
  * action=printpdf: print the page to PDF with Chromium.
@@ -33,6 +34,9 @@ class PrintPdfAction extends Action {
 
 	/** Seconds Chromium may take for one page */
 	private const TIMEOUT = 120;
+
+	/** Seconds a request waits for a free render slot before answering 503 */
+	private const SLOT_WAIT = 30;
 
 	public function __construct(
 		Article $article,
@@ -69,9 +73,11 @@ class PrintPdfAction extends Action {
 	/** @inheritDoc */
 	public function show() {
 		$config = $this->getContext()->getConfig();
-		$chrome = $config->get( 'PrintPdfChromePath' );
-		if ( !is_file( $chrome ) || !is_executable( $chrome ) ) {
-			$this->showError( 500, 'printpdf-error-chrome-missing', $chrome );
+		$chromePath = $config->get( 'PrintPdfChromePath' );
+		// Resolved once, for the cache key and the command alike: the `current` link may move
+		$chrome = realpath( $chromePath );
+		if ( $chrome === false || !is_file( $chrome ) || !is_executable( $chrome ) ) {
+			$this->showError( 500, 'printpdf-error-chrome-missing', $chromePath );
 			return;
 		}
 		$page = $this->getWikiPage();
@@ -103,23 +109,106 @@ class PrintPdfAction extends Action {
 			// Wait for network resources (CSS images, fonts) before printing
 			'--virtual-time-budget=10000',
 		];
+		[ $document, $files ] = $this->buildDocument( $parserOutput );
+		// Everything the PDF depends on: the document (content, CSS, source), the local files it
+		// shows (a re-uploaded image keeps its URL), the renderer (Chromium's versioned
+		// directory, the user it runs as) and Chromium's flags
+		$key = hash( 'sha256', implode( "\0", [
+			$document, self::filesFingerprint( $files ), ...$render, ...$flags,
+		] ) );
+		$cache = new PdfCache(
+			$config->get( 'PrintPdfCacheDirectory' ) ?? $this->defaultCacheDirectory(),
+			$config->get( 'PrintPdfMaxRenders' ),
+			$config->get( 'PrintPdfCacheExpiryDays' )
+		);
+		$pageId = $page->getId();
+		$revisionId = $page->getLatest();
+
+		try {
+			$cache->ensureTrusted();
+			$pdf = $cache->open( $pageId, $revisionId, $key );
+			if ( $pdf !== null ) {
+				$this->sendPdf( $pdf, 'hit' );
+				return;
+			}
+			// A ticket bounds the PHP workers rendering or waiting; requests for the page wait for
+			// one render and then find it cached; a render slot bounds the Chromiums
+			[ $state, $value ] = $cache->withTicket( fn () => $cache->withPageLock(
+				$pageId,
+				self::TIMEOUT + self::SLOT_WAIT,
+				function () use ( $cache, $pageId, $revisionId, $key, $render, $flags, $document ) {
+					$pdf = $cache->open( $pageId, $revisionId, $key );
+					return $pdf !== null ? [ 'hit', $pdf ] : $cache->withRenderSlot(
+						self::SLOT_WAIT,
+						fn () => $this->render( $cache, $render, $flags, $document, $pageId, $revisionId, $key )
+					);
+				}
+			) );
+		} catch ( PdfCacheBusy ) {
+			$this->getRequest()->response()->header( 'Retry-After: ' . self::SLOT_WAIT );
+			$this->showError( 503, 'printpdf-error-busy' );
+			return;
+		} catch ( RuntimeException $e ) {
+			LoggerFactory::getInstance( 'PrintPdf' )->error( 'Cache failure: {message}', [ 'message' => $e->getMessage() ] );
+			$this->showError( 500, 'printpdf-error-cache' );
+			return;
+		}
+		if ( $state === 'failed' ) {
+			[ $exitCode, $output ] = $value;
+			$this->showError( 500, 'printpdf-error-render', (string)$exitCode,
+				$config->get( MainConfigNames::ShowExceptionDetails ) ? $output : null );
+			return;
+		}
+		$this->sendPdf( $value, $state );
+	}
+
+	/**
+	 * Path, size and modification time of each file.
+	 *
+	 * @param string[] $files
+	 * @return string
+	 */
+	private static function filesFingerprint( array $files ): string {
+		$fingerprint = [];
+		foreach ( array_unique( $files ) as $file ) {
+			$stat = @stat( $file );
+			$fingerprint[] = $file . ':' . ( $stat ? $stat['size'] . ':' . $stat['mtime'] : '-' );
+		}
+		return implode( "\n", $fingerprint );
+	}
+
+	/**
+	 * Render the document into the cache.
+	 *
+	 * @param PdfCache $cache
+	 * @param string[] $render the renderer's command: [ sudo …, ] bin/render, Chromium
+	 * @param string[] $flags Chromium's flags
+	 * @param string $document
+	 * @param int $pageId
+	 * @param int $revisionId
+	 * @param string $key
+	 * @return array{string,mixed} [ 'miss', the published PDF opened for reading ] or
+	 *  [ 'failed', [ exit code, output ] ]
+	 */
+	private function render(
+		PdfCache $cache, array $render, array $flags, string $document, int $pageId, int $revisionId, string $key
+	): array {
 		// The PDF goes to a file of the PHP user's (the shell redirects as that user), not into
 		// memory: image-heavy pages give PDFs of tens of megabytes
-		$pdf = tempnam( wfTempDir(), 'printpdf' );
-		if ( $pdf === false ) {
-			$this->showError( 500, 'printpdf-error-render', '-' );
-			return;
+		$file = $cache->newTemporaryFile();
+		if ( $file === null ) {
+			return [ 'failed', [ '-', 'no temporary file in the cache directory' ] ];
 		}
 		try {
 			$result = $this->commandFactory->create()
 				->params( ...$render, ...$flags )
-				->unsafeParams( '>', escapeshellarg( $pdf ) )
-				->stdin( $this->buildDocument( $parserOutput ) )
+				->unsafeParams( '>', escapeshellarg( $file ) )
+				->stdin( $document )
 				// Chromium reserves far more virtual memory than it uses, so a memory limit
 				// (ulimit -v) kills it; CPU time adds up over its processes. Only wall time counts.
 				->limits( [ 'memory' => 0, 'time' => 0, 'filesize' => 0, 'walltime' => self::TIMEOUT ] )
 				->execute();
-			if ( $result->getExitCode() !== 0 || file_get_contents( $pdf, false, null, 0, 5 ) !== '%PDF-' ) {
+			if ( $result->getExitCode() !== 0 || file_get_contents( $file, false, null, 0, 5 ) !== '%PDF-' ) {
 				$output = substr( $result->getStderr(), -4000 );
 				LoggerFactory::getInstance( 'PrintPdf' )->error(
 					'Rendering failed for {title} with exit code {exitCode}: {output}',
@@ -129,14 +218,25 @@ class PrintPdfAction extends Action {
 						'output' => $output,
 					]
 				);
-				$this->showError( 500, 'printpdf-error-render', (string)$result->getExitCode(),
-					$config->get( MainConfigNames::ShowExceptionDetails ) ? $output : null );
-				return;
+				return [ 'failed', [ $result->getExitCode(), $output ] ];
 			}
-			$this->sendPdf( $pdf );
+			// Opened while the page's lock is held: no newer PDF of the page can replace it first
+			$pdf = $cache->publish( $file, $pageId, $revisionId, $key )
+				? $cache->open( $pageId, $revisionId, $key ) : null;
+			return $pdf !== null ? [ 'miss', $pdf ] : [ 'failed', [ '-', 'the PDF could not be stored in the cache' ] ];
 		} finally {
-			unlink( $pdf );
+			if ( is_file( $file ) ) {
+				@unlink( $file );
+			}
 		}
+	}
+
+	/**
+	 * $wgCacheDirectory/printpdf, or printpdf-cache in the temporary directory without one.
+	 */
+	private function defaultCacheDirectory(): string {
+		$cacheDirectory = $this->getContext()->getConfig()->get( MainConfigNames::CacheDirectory );
+		return $cacheDirectory ? "$cacheDirectory/printpdf" : wfTempDir() . '/printpdf-cache';
 	}
 
 	/**
@@ -144,8 +244,11 @@ class PrintPdfAction extends Action {
 	 * with the site's logo, and the source as CSS custom properties on the root element for
 	 * Print.css to place (`--printpdf-sitename`, `--printpdf-permalink`, `--printpdf-revision-date`,
 	 * CSS strings).
+	 *
+	 * @return array{string,string[]} the document, and the local files it shows
 	 */
-	private function buildDocument( ParserOutput $parserOutput ): string {
+	private function buildDocument( ParserOutput $parserOutput ): array {
+		$files = [];
 		$config = $this->getContext()->getConfig();
 		$title = $this->getTitle();
 		$page = $this->getWikiPage();
@@ -157,7 +260,7 @@ class PrintPdfAction extends Action {
 			'enableSectionEditLinks' => false,
 			'absoluteURLs' => true,
 		] )->getContentHolderText();
-		$content = self::localizeImages( $content, $uploads, $expandUrl );
+		$content = self::localizeImages( $content, $uploads, $expandUrl, $files );
 		$heading = $parserOutput->getTitleText();
 		if ( $heading === '' ) {
 			$heading = htmlspecialchars( $title->getPrefixedText() );
@@ -168,7 +271,8 @@ class PrintPdfAction extends Action {
 		$header = $logo === null ? '' : self::localizeImages(
 			Html::element( 'img', [ 'class' => 'printpdf-logo', 'src' => $logo, 'alt' => $sitename ] ),
 			$uploads + [ $config->get( MainConfigNames::ResourceBasePath ) => MW_INSTALL_PATH ],
-			$expandUrl
+			$expandUrl,
+			$files
 		);
 		$source = [
 			'--printpdf-sitename' => $sitename,
@@ -183,7 +287,7 @@ class PrintPdfAction extends Action {
 		$skinName = $config->get( MainConfigNames::DefaultSkin );
 		$css = $this->getStyles( $skinName, $language->getCode(), $content, $parserOutput->getModuleStyles() );
 
-		return "<!DOCTYPE html>\n"
+		return [ "<!DOCTYPE html>\n"
 			. Html::openElement( 'html', [
 				'lang' => $language->getHtmlCode(), 'dir' => $language->getDir(), 'style' => $style,
 			] )
@@ -201,7 +305,7 @@ class PrintPdfAction extends Action {
 			. Html::rawElement( 'h1', [ 'id' => 'firstHeading', 'class' => 'firstHeading mw-first-heading' ], $heading )
 			. '<div id="bodyContent"><div id="mw-content-text" class="mw-body-content">'
 			. $content
-			. '</div></div></div></body></html>';
+			. '</div></div></div></body></html>', $files ];
 	}
 
 	/**
@@ -258,9 +362,12 @@ class PrintPdfAction extends Action {
 	 * @param string $html
 	 * @param array<string,string> $roots URL path => directory, e.g. $wgUploadPath => $wgUploadDirectory
 	 * @param callable(string):string $expandUrl relative URL to absolute URL
+	 * @param string[] &$files gets the local files the result points at
 	 * @return string
 	 */
-	public static function localizeImages( string $html, array $roots, callable $expandUrl ): string {
+	public static function localizeImages(
+		string $html, array $roots, callable $expandUrl, array &$files = []
+	): string {
 		// Each URL prefix (relative and absolute) => [ URL path, directory ]
 		$prefixes = [];
 		foreach ( $roots as $urlPath => $directory ) {
@@ -273,13 +380,14 @@ class PrintPdfAction extends Action {
 		uksort( $prefixes, static fn ( $a, $b ) => strlen( $b ) <=> strlen( $a ) );
 		$prefixPattern = implode( '|', array_map( static fn ( $p ) => preg_quote( $p, '#' ), array_keys( $prefixes ) ) );
 
-		$localizeUrl = static function ( array $url ) use ( $prefixes, $expandUrl ) {
+		$localizeUrl = static function ( array $url ) use ( $prefixes, $expandUrl, &$files ) {
 			[ $urlPath, $directory ] = $prefixes[$url['prefix']];
 			// The file's path: without query or fragment, decoded; no NUL (realpath() throws on it)
 			$path = rawurldecode( html_entity_decode( preg_replace( '/[?#].*/s', '', $url['rest'] ) ) );
 			$root = realpath( $directory );
 			$file = str_contains( $path, "\0" ) ? false : realpath( $directory . $path );
 			if ( $root !== false && $file !== false && str_starts_with( $file, "$root/" ) && is_file( $file ) ) {
+				$files[] = $file;
 				return $url['lead'] . self::fileUrl( $file );
 			}
 			return $url['lead'] . $expandUrl( $urlPath . $url['rest'] );
@@ -323,9 +431,11 @@ class PrintPdfAction extends Action {
 	}
 
 	/**
-	 * @param string $pdf path of the PDF file
+	 * @param resource $handle the PDF, opened for reading (stays readable if the cache removes
+	 *  the file meanwhile)
+	 * @param string $cacheState 'hit' or 'miss'
 	 */
-	private function sendPdf( string $pdf ): void {
+	private function sendPdf( $handle, string $cacheState ): void {
 		$this->getOutput()->disable();
 		$name = $this->getTitle()->getText() . '.pdf';
 		$asciiName = preg_replace( '/[^A-Za-z0-9 ._-]/', '_', $name );
@@ -333,11 +443,14 @@ class PrintPdfAction extends Action {
 		$response->header( 'Content-Type: application/pdf' );
 		$response->header( "Content-Disposition: inline; filename=\"$asciiName\"; filename*=UTF-8''"
 			. rawurlencode( $name ) );
-		$response->header( 'Content-Length: ' . filesize( $pdf ) );
+		$response->header( 'Content-Length: ' . fstat( $handle )['size'] );
 		$response->header( 'X-Robots-Tag: noindex' );
 		// Rendered for whoever holds the printpdf right: no shared cache may replay it
 		$response->header( 'Cache-Control: private, no-store' );
-		readfile( $pdf );
+		// hit: served from PrintPdf's cache; miss: rendered for this request
+		$response->header( "X-PrintPdf-Cache: $cacheState" );
+		fpassthru( $handle );
+		fclose( $handle );
 	}
 
 	private function showError( int $status, string $key, string $param = '', ?string $details = null ): void {

@@ -1,6 +1,6 @@
 {
 	"name": "PrintPdf",
-	"version": "0.3.2",
+	"version": "0.4.1",
 	"author": [
 		"Anton Krom"
 	],
@@ -49,6 +49,18 @@
 		"PrintPdfRunAs": {
 			"description": "System user that runs Chromium (through sudo -n -u), so it can't read or write the wiki's files; null runs it as the PHP user.",
 			"value": null
+		},
+		"PrintPdfCacheDirectory": {
+			"description": "Directory dedicated to rendered PDFs and their locks, owned by the PHP user, writable only by it, outside the web root; null uses $wgCacheDirectory/printpdf, or printpdf-cache in the temporary directory.",
+			"value": null
+		},
+		"PrintPdfMaxRenders": {
+			"description": "How many PDFs may render at once; up to 4 more requests wait (30 s for a slot), further ones get 503 at once.",
+			"value": 2
+		},
+		"PrintPdfCacheExpiryDays": {
+			"description": "Days after which a cached PDF is rendered again (and removed if nobody asks for it).",
+			"value": 30
 		}
 	},
 	"MessagesDirs": {

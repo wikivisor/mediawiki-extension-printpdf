@@ -10,6 +10,8 @@
 	"printpdf-error-chrome-missing": "Error shown when the configured Chromium binary is missing.\n\nParameters:\n* $1 - configured path ($wgPrintPdfChromePath)",
 	"printpdf-error-render": "Error shown when Chromium exited without producing a PDF.\n\nParameters:\n* $1 - exit code",
 	"printpdf-error-nopage": "Error shown when the PDF action is used on a page that does not exist.",
+	"printpdf-error-busy": "Error shown (HTTP 503) when no render slot became free in time ($wgPrintPdfMaxRenders renders already running).",
+	"printpdf-error-cache": "Error shown when the cache directory can't be created, is writable by others, or its lock files fail.",
 	"right-printpdf": "{{doc-right|printpdf}}",
 	"action-printpdf": "{{doc-action|printpdf}}"
 }

@@ -36,6 +36,31 @@ Requires MediaWiki 1.47+ and Chromium's headless shell on the web server.
    `$wgPrintPdfRunAs` it runs as that system user through sudo instead of the PHP user, so it
    can't read LocalSettings.php or write the wiki's files.
 
+Step 3 runs only when the PDF isn't cached. The cache key is a hash of the document (content,
+CSS, source), the size and time of the local files it shows, Chromium's real path (its version
+directory) and its flags, so an edit of the page, a template it uses, an uploaded image,
+MediaWiki:Print.css or the skin, or a Chromium update gives a fresh PDF. Images and fonts
+that CSS references aren't in the key: they catch up when the PDF expires
+(`$wgPrintPdfCacheExpiryDays` after its render). A cached PDF is
+`<page id>-<revision id>-<key>.pdf` in `$wgPrintPdfCacheDirectory`; storing one removes the
+page's older PDFs. Requests for a page wait for one render; at most `$wgPrintPdfMaxRenders`
+renders run at once and up to 4 more requests wait (30 s for a slot); beyond that, or after
+the wait, a request gets `503` with `Retry-After`, so PDF requests hold at most
+`$wgPrintPdfMaxRenders` + 4 PHP workers. The response header `X-PrintPdf-Cache` says `hit` or
+`miss`.
+
+| Setting | Default | |
+|---|---|---|
+| `$wgPrintPdfChromePath` | `/opt/chrome-headless-shell/current` | Chromium headless shell |
+| `$wgPrintPdfRunAs` | `null` (the PHP user) | system user running Chromium through sudo |
+| `$wgPrintPdfCacheDirectory` | `$wgCacheDirectory/printpdf`, else `printpdf-cache` in the temporary directory | dedicated to PrintPdf, outside the web root, owned by the PHP user and writable only by it (else PDFs fail with a logged error); not a symlink |
+| `$wgPrintPdfMaxRenders` | `2` | renders at once |
+| `$wgPrintPdfCacheExpiryDays` | `30` | a cached PDF is rendered again after this many days, and removed if nobody asks for it |
+
+A shared temporary directory works, but a dedicated one is safer, for example
+`install -d -m 700 -o www-data -g www-data /var/cache/printpdf` with
+`$wgPrintPdfCacheDirectory = '/var/cache/printpdf';`.
+
 ## Server setup (Ubuntu 24.04)
 
 As root. Chrome for Testing pinned in a versioned directory; `current` links to the one in use.
@@ -108,9 +133,8 @@ uploads it can't read, PDFs come out without their images. Then set
    // $wgPrintPdfRunAs = 'printpdf';
    ```
 
-3. Who may print: the right `printpdf`, granted to sysops by default. Every request starts
-   Chromium (no render cache or concurrency limit yet), so grant it to readers
-   (`$wgGroupPermissions['*']['printpdf'] = true;`) only for a test, behind a CDN challenge.
+3. Who may print: the right `printpdf`, granted to sysops by default. With the cache and the
+   render limit, readers can have it too: `$wgGroupPermissions['*']['printpdf'] = true;`.
 
 Users with the right see a **PDF** item among the page actions (not on old revisions: the
 action prints the current revision); the URL is `<page URL>?action=printpdf`.
